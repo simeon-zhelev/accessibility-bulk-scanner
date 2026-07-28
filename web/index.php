@@ -87,6 +87,16 @@
     font-family:'IBM Plex Mono', ui-monospace, monospace; font-size:.85em;
     background:var(--bg); border:1px solid var(--line); padding:1px 5px; border-radius:5px;
   }
+  .sampling-option {
+    display:flex; align-items:center; gap:12px; border:1px solid var(--line);
+    border-radius:var(--radius-sm); padding:14px 16px; background:#fff;
+  }
+  .sampling-option input { width:18px; height:18px; accent-color:var(--accent); flex:none; }
+  .sampling-copy { flex:1; min-width:0; }
+  .sampling-copy label { font-family:'Source Sans 3', sans-serif; font-weight:400; cursor:pointer; }
+  .sampling-copy .hint { display:block; color:var(--muted); font-size:13px; margin-top:2px; }
+  .sampling-option select { width:auto; min-width:180px; padding:9px 42px 9px 12px; }
+  .sampling-option select:disabled { opacity:.55; background-color:var(--bg); }
 
   .actions { margin-top:26px; display:flex; gap:14px; align-items:center; flex-wrap:wrap; }
   button.primary {
@@ -185,6 +195,8 @@
     .card { padding:20px; border-radius:16px; }
     form .grid { grid-template-columns:1fr; gap:16px; }   /* single column */
     #sitemap { padding:14px 15px; }
+    .sampling-option { align-items:flex-start; flex-wrap:wrap; }
+    .sampling-option select { width:100%; margin-left:30px; }
 
     /* full-width primary action for an easy tap target */
     .actions { margin-top:20px; flex-direction:column; align-items:stretch; gap:12px; }
@@ -247,6 +259,22 @@
         <div class="field">
           <label for="max-urls">Max pages <span class="hint">— blank = all</span></label>
           <input type="number" id="max-urls" name="max-urls" min="1" max="5000" placeholder="all (e.g. 20 for a trial)">
+        </div>
+
+        <div class="field full">
+          <label>Scan coverage</label>
+          <div class="sampling-option">
+            <input type="checkbox" id="representative-scan" name="representative-scan">
+            <div class="sampling-copy">
+              <label for="representative-scan">Scan representative templates only</label>
+              <span class="hint">Compare lightweight page structure first, then skip pages that share the same template</span>
+            </div>
+            <select id="representatives-per-template" name="representatives-per-template" disabled
+                    aria-label="Maximum representatives per template">
+              <option value="2">Up to 2 per template</option>
+              <option value="3" selected>Up to 3 per template</option>
+            </select>
+          </div>
         </div>
 
         <div class="field">
@@ -327,6 +355,14 @@ const summaryEl = document.getElementById('summary');
 const resultActions = document.getElementById('resultActions');
 const reportFrame = document.getElementById('reportFrame');
 const errorEl = document.getElementById('error');
+const representativeScan = document.getElementById('representative-scan');
+const representativesPerTemplate = document.getElementById('representatives-per-template');
+
+function syncRepresentativeControls() {
+  representativesPerTemplate.disabled = !representativeScan.checked;
+}
+representativeScan.addEventListener('change', syncRepresentativeControls);
+syncRepresentativeControls();
 
 const impactColor = { critical:'#ef4444', serious:'#f97316', moderate:'#eab308', minor:'#3b82f6' };
 let es = null;
@@ -389,7 +425,10 @@ form.addEventListener('submit', (e) => {
   const data = new FormData(form);
   const params = new URLSearchParams();
   for (const [k, v] of data.entries()) {
-    if (k === 'no-best-practice' || k === 'crawl') { params.set(k, '1'); continue; }
+    if (k === 'no-best-practice' || k === 'crawl' || k === 'representative-scan') {
+      params.set(k, '1');
+      continue;
+    }
     if (v !== '') params.set(k, v);
   }
   params.set('token', scanToken);
@@ -522,15 +561,22 @@ function addLogRow(d) {
 
 function renderSummary(s) {
   const cards = [
-    { n:s.pages, l:'Pages scanned' },
+    { n:s.pages, l:s.representativeScan ? 'Representative pages' : 'Pages scanned' },
+  ];
+  if (s.representativeScan) {
+    cards.push({ n:s.discoveredPages, l:'Pages discovered' });
+    cards.push({ n:s.templateSkippedPages, l:'Same-template skipped', cls:s.templateSkippedPages ? 'ok' : '' });
+    if (s.limitSkippedPages) cards.push({ n:s.limitSkippedPages, l:'Skipped by page limit' });
+  }
+  cards.push(
     { n:s.pagesWithIssues, l:'Pages with issues' },
     { n:s.cleanPages, l:'Clean pages', cls:'ok' },
     { n:s.uniqueRules, l:'Failing rules' },
     { n:s.critical, l:'Critical', cls:'critical' },
     { n:s.serious, l:'Serious', cls:'serious' },
     { n:s.moderate, l:'Moderate', cls:'moderate' },
-    { n:s.minor, l:'Minor', cls:'minor' },
-  ];
+    { n:s.minor, l:'Minor', cls:'minor' }
+  );
   if (s.errorPages) cards.push({ n:s.errorPages, l:'Pages errored' });
   summaryEl.innerHTML = cards.map(c =>
     `<div class="stat ${c.cls || ''}"><div class="n">${c.n}</div><div class="l">${c.l}</div></div>`
