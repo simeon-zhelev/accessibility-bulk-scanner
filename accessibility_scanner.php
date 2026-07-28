@@ -74,6 +74,7 @@ function parse_args(array $argv): array {
         'url'         => null,         // site URL — sitemap is auto-discovered
         'crawl'       => false,        // force an HTML crawl (skip sitemap)
         'crawl-depth' => 0,            // link depth for the crawl (0 = unlimited)
+        'representatives-per-template' => 0, // 0 = scan every discovered page
         'tags'        => 'wcag2a,wcag2aa,wcag21a,wcag21aa,wcag22aa,best-practice',
         'standard'    => null,         // shortcut that overrides --tags
         'no-best-practice' => false,
@@ -89,7 +90,8 @@ function parse_args(array $argv): array {
         'compare'     => null,         // baseline snapshot to diff against
     ];
     $opts = getopt('', [
-        'sitemap:', 'url:', 'crawl', 'crawl-depth:', 'tags:', 'standard:',
+        'sitemap:', 'url:', 'crawl', 'crawl-depth:', 'representatives-per-template:',
+        'tags:', 'standard:',
         'no-best-practice', 'max-urls:', 'concurrency:', 'timeout:', 'node:',
         'runner:', 'output:', 'csv:', 'pdf::', 'snapshot::', 'compare:', 'help',
     ]);
@@ -117,7 +119,11 @@ Options:
                        same-origin <a href> links from the start URL. Crawling
                        also kicks in automatically when no sitemap is found.
   --crawl-depth=N      Limit crawl link depth (0 = unlimited, the default;
-                       bounded by --max-urls, or 2000 pages when unset)
+                       bounded by --max-urls for full scans or a 2000-page
+                       safety cap during representative discovery)
+  --representatives-per-template=N
+                       Template-aware representative scan: up to 2 or 3 pages
+                       per detected template (default: 0 = scan every page)
   --standard=S         Convenience preset, sets --tags:
                          wcag2a | wcag2aa | wcag21a | wcag21aa |
                          wcag22aa (default) | section508
@@ -165,6 +171,13 @@ HELP;
     $args['no-best-practice'] = isset($opts['no-best-practice']);
     $args['crawl']       = isset($opts['crawl']);
     $args['crawl-depth'] = max(0, (int)($opts['crawl-depth'] ?? 0));
+    $args['representatives-per-template'] =
+        (int)($args['representatives-per-template'] ?? 0);
+
+    if (!in_array($args['representatives-per-template'], [0, 2, 3], true)) {
+        fwrite(STDERR, "❌  --representatives-per-template must be 0, 2, or 3\n");
+        exit(1);
+    }
 
     // --standard overrides --tags
     if (!empty($opts['standard'])) {
@@ -431,6 +444,158 @@ function crawl_group_name(string $url): string {
     return $seg !== '' ? $seg : 'Pages';
 }
 
+/** Convert a machine-facing template or content-type slug to a report label. */
+function template_label(string $slug): string {
+    $slug = preg_replace('/\.(php|liquid)$/i', '', trim($slug));
+    $slug = preg_replace('/^(single|template|page-template|post-type-archive)[-_]/i', '', $slug);
+    $label = ucwords(trim(str_replace(['-', '_'], ' ', $slug)));
+    return $label !== '' ? $label : 'Pages';
+}
+
+/** Bucket counts so content differences do not make structurally equal pages unique. */
+function template_count_bucket(int $count): string {
+    if ($count <= 0) return '0';
+    if ($count === 1) return '1';
+    if ($count <= 4) return '2-4';
+    if ($count <= 8) return '5-8';
+    if ($count <= 16) return '9-16';
+    return '17+';
+}
+
+/**
+ * Build a lightweight, text-independent page-template fingerprint.
+ *
+ * CMS template/body markers carry more meaning than generic DOM tokens.
+ * Counts are deliberately bucketed and generated IDs/text are ignored so two
+ * posts with different content still compare as the same layout.
+ */
+function template_profile_from_html(string $html, string $url,
+                                    string $fallbackGroup = 'Pages'): array {
+    libxml_use_internal_errors(true);
+    $doc = new DOMDocument();
+    $loaded = $doc->loadHTML($html);
+    libxml_clear_errors();
+    if (!$loaded) return template_profile_from_url($url, $fallbackGroup);
+
+    $xpath = new DOMXPath($doc);
+    $body = $doc->getElementsByTagName('body')->item(0);
+    $bodyClasses = $body instanceof DOMElement
+        ? strtolower(trim($body->getAttribute('class')))
+        : '';
+    $classes = preg_split('/\s+/', $bodyClasses, -1, PREG_SPLIT_NO_EMPTY) ?: [];
+
+    $contentType = $fallbackGroup;
+    foreach ($classes as $class) {
+        if (preg_match('/^single-([a-z][a-z0-9_-]*)$/', $class, $m)
+            && strpos($m[1], 'format-') !== 0) {
+            $contentType = template_label($m[1]);
+            break;
+        }
+        if (preg_match('/^post-type-archive-([a-z][a-z0-9_-]*)$/', $class, $m)) {
+            $contentType = template_label($m[1]) . ' Archive';
+            break;
+        }
+        if (preg_match('/^template-([a-z][a-z0-9_-]*)$/', $class, $m)) {
+            $contentType = template_label($m[1]);
+            break;
+        }
+    }
+
+    if ($contentType === $fallbackGroup) {
+        $ogType = trim((string)$xpath->evaluate(
+            'string(//meta[translate(@property,"ABCDEFGHIJKLMNOPQRSTUVWXYZ","abcdefghijklmnopqrstuvwxyz")="og:type"]/@content)'
+        ));
+        if ($ogType !== '' && !in_array(strtolower($ogType), ['website', 'object'], true)) {
+            $contentType = template_label($ogType);
+        }
+    }
+
+    $markers = [];
+    foreach ($classes as $class) {
+        if (preg_match(
+            '/^(single(?:-[a-z0-9_-]+)?|post-type-archive-[a-z0-9_-]+|'
+            . 'page-template(?:-[a-z0-9_-]+)?|template-[a-z0-9_-]+|'
+            . 'archive|blog|home)$/',
+            $class
+        )) {
+            $markers[$class] = true;
+        }
+    }
+
+    $tokens = [];
+    foreach ([
+        'main','section','article','aside','nav','header','footer',
+        'h1','h2','h3','form','table','figure','picture','img','video','iframe','ul','ol',
+    ] as $tag) {
+        $tokens["tag:$tag:" . template_count_bucket($doc->getElementsByTagName($tag)->length)] = true;
+    }
+    $tokens['nodes:' . template_count_bucket($xpath->query('//*')->length)] = true;
+
+    $bodyText = $body instanceof DOMElement ? $body->textContent : '';
+    $textLength = strlen(trim((string)preg_replace('/\s+/', ' ', $bodyText)));
+    $tokens['text:' . template_count_bucket((int)ceil($textLength / 1000))] = true;
+
+    // Reusable components are a useful generic fallback when CMS markers are
+    // unavailable. Restricting the vocabulary avoids utility/CSS hash noise.
+    $componentWords = [
+        'hero','banner','gallery','carousel','slider','accordion','faq','form',
+        'video','map','testimonial','pricing','team','related','sidebar',
+        'product','service','portfolio','case-study','contact','cta',
+    ];
+    foreach ($xpath->query('//main|//section|//article|//aside|//form') as $element) {
+        if (!$element instanceof DOMElement) continue;
+        $raw = strtolower($element->getAttribute('class') . ' ' . $element->getAttribute('id'));
+        foreach ($componentWords as $word) {
+            if (strpos($raw, $word) !== false) $tokens["component:$word"] = true;
+        }
+    }
+
+    ksort($markers);
+    ksort($tokens);
+    return [
+        'content_type' => $contentType,
+        'marker'       => implode('|', array_keys($markers)),
+        'tokens'       => array_keys($tokens),
+    ];
+}
+
+/** URL-only fallback used when a representative HTML probe cannot be fetched. */
+function template_profile_from_url(string $url, string $group = 'Pages'): array {
+    $path = trim((string)parse_url($url, PHP_URL_PATH), '/');
+    $segments = $path === '' ? [] : explode('/', $path);
+    $slug = $segments ? end($segments) : '';
+    $tokens = [
+        'path-depth:' . template_count_bucket(count($segments)),
+        'slug-length:' . template_count_bucket((int)ceil(strlen((string)$slug) / 10)),
+        'query:' . (parse_url($url, PHP_URL_QUERY) === null ? '0' : '1'),
+        'dated:' . (preg_match('#/(19|20)\d{2}/(?:0?[1-9]|1[0-2])/#', '/' . $path . '/') ? '1' : '0'),
+        'numeric-slug:' . (preg_match('/^\d+$/', (string)$slug) ? '1' : '0'),
+    ];
+    sort($tokens);
+    return ['content_type' => $group, 'marker' => '', 'tokens' => $tokens];
+}
+
+/** Similarity from 0–1; conflicting explicit template markers never cluster. */
+function template_profile_similarity(array $a, array $b): float {
+    $aMarker = (string)($a['marker'] ?? '');
+    $bMarker = (string)($b['marker'] ?? '');
+    if ($aMarker !== '' && $bMarker !== '' && $aMarker !== $bMarker) return 0.0;
+
+    $aTokens = array_fill_keys($a['tokens'] ?? [], true);
+    $bTokens = array_fill_keys($b['tokens'] ?? [], true);
+    $union = count($aTokens + $bTokens);
+    $intersection = count(array_intersect_key($aTokens, $bTokens));
+    $structural = $union > 0 ? $intersection / $union : 1.0;
+
+    if ($aMarker !== '' && $aMarker === $bMarker) {
+        return 0.45 + (0.55 * $structural);
+    }
+    if (($aMarker === '') !== ($bMarker === '')) {
+        return 0.6 * $structural;
+    }
+    return $structural;
+}
+
 /**
  * Resolve a possibly-relative href against a base URL into an absolute URL,
  * with `.`/`..` normalisation and fragment stripping. Returns null for
@@ -474,19 +639,21 @@ function resolve_url(string $base, string $rel): ?string {
 /**
  * Breadth-first crawl of a site's HTML pages, following same-origin <a href>
  * links from a start URL. This is the fallback when a site has no XML sitemap.
- * Returns the same [urls, urlToGroup] shape as collect_urls().
+ * Returns [urls, urlToGroup, templateProfiles]. The third value lets
+ * representative scans reuse HTML already downloaded during discovery.
  *
  * $maxUrls caps the pages discovered (defaults to CRAWL_DEFAULT_CAP when null).
  * $maxDepth limits link depth from the start page (0 = unlimited, bounded by
  * the page cap). $log is an optional progress callback (defaults to echo).
  */
-function crawl_site(string $startUrl, ?int $maxUrls = null, int $maxDepth = 0, ?callable $log = null): array {
+function crawl_site(string $startUrl, ?int $maxUrls = null, int $maxDepth = 0,
+                    ?callable $log = null, ?callable $shouldStop = null): array {
     $say = function (string $m) use ($log) { $log ? $log($m) : print($m . "\n"); };
 
     $startUrl = trim($startUrl);
     if (!preg_match('#^https?://#i', $startUrl)) $startUrl = 'https://' . ltrim($startUrl, '/');
     $b = parse_url($startUrl);
-    if ($b === false || empty($b['host'])) return [[], []];
+    if ($b === false || empty($b['host'])) return [[], [], []];
     $scheme = $b['scheme'] ?? 'https';
     $host   = strtolower($b['host'] . (isset($b['port']) ? ':' . $b['port'] : ''));
     $origin = $scheme . '://' . $host;
@@ -494,12 +661,14 @@ function crawl_site(string $startUrl, ?int $maxUrls = null, int $maxDepth = 0, ?
 
     $urls = [];
     $urlToGroup = [];
+    $profiles = [];
     $visited = [$startUrl => true];
     $queue = [[$startUrl, 0]];
 
     $say("\n🕸  Crawling {$origin} for HTML pages (cap {$cap}) …");
 
-    while ($queue && count($urls) < $cap) {
+    while ($queue && count($urls) < $cap
+           && (!$shouldStop || !$shouldStop())) {
         [$url, $depth] = array_shift($queue);
         try {
             $html = http_get($url, 20);
@@ -511,7 +680,9 @@ function crawl_site(string $startUrl, ?int $maxUrls = null, int $maxDepth = 0, ?
         if (!preg_match('/<(!doctype|html|head|body|a\b)/i', $html)) continue;
 
         $urls[] = $url;
-        $urlToGroup[$url] = crawl_group_name($url);
+        $fallbackGroup = crawl_group_name($url);
+        $profiles[$url] = template_profile_from_html($html, $url, $fallbackGroup);
+        $urlToGroup[$url] = $profiles[$url]['content_type'] ?: $fallbackGroup;
         $say('  ↳ [' . count($urls) . "] {$url}");
 
         if (($maxDepth > 0 && $depth >= $maxDepth) || count($urls) >= $cap) continue;
@@ -521,6 +692,7 @@ function crawl_site(string $startUrl, ?int $maxUrls = null, int $maxDepth = 0, ?
         $doc->loadHTML($html);
         libxml_clear_errors();
         foreach ($doc->getElementsByTagName('a') as $a) {
+            if ($shouldStop && $shouldStop()) break;
             $abs = resolve_url($url, $a->getAttribute('href'));
             if ($abs === null || isset($visited[$abs])) continue;
             $ph = parse_url($abs);
@@ -536,7 +708,333 @@ function crawl_site(string $startUrl, ?int $maxUrls = null, int $maxDepth = 0, ?
 
     $groupCount = count(array_unique(array_values($urlToGroup)));
     $say('   Discovered ' . count($urls) . " page URL(s) across $groupCount section(s) by crawling\n");
-    return [$urls, $urlToGroup];
+    return [$urls, $urlToGroup, $profiles];
+}
+
+/** Pick a deterministic, URL-diverse probe pool rather than the first N URLs. */
+function representative_candidates(array $urls, int $limit = 12): array {
+    $urls = array_values(array_unique($urls));
+    $count = count($urls);
+    if ($count <= $limit) return $urls;
+
+    $chosen = [];
+    foreach ([0, .25, .5, .75, 1] as $position) {
+        $index = (int)round(($count - 1) * $position);
+        $chosen[$urls[$index]] = true;
+    }
+
+    $byLength = $urls;
+    usort($byLength, function (string $a, string $b): int {
+        $aPath = (string)parse_url($a, PHP_URL_PATH);
+        $bPath = (string)parse_url($b, PHP_URL_PATH);
+        return strlen($aPath) <=> strlen($bPath) ?: strcmp($a, $b);
+    });
+    $chosen[$byLength[0]] = true;
+    $chosen[$byLength[count($byLength) - 1]] = true;
+
+    // A stable hash fill spreads the remaining probes without relying on
+    // sitemap order and produces the same sample for identical URL sets.
+    $byHash = $urls;
+    usort($byHash, fn(string $a, string $b): int =>
+        strcmp(hash('sha256', $a), hash('sha256', $b)));
+    foreach ($byHash as $url) {
+        if (count($chosen) >= $limit) break;
+        $chosen[$url] = true;
+    }
+
+    return array_values(array_filter(
+        $urls, fn(string $url): bool => isset($chosen[$url])
+    ));
+}
+
+/**
+ * Fetch representative probe pages concurrently. These are ordinary HTML
+ * requests; they do not render pages or run axe-core.
+ */
+function fetch_template_profiles(array $urls, array $urlToGroup,
+                                 array $knownProfiles = [], ?callable $log = null,
+                                 ?callable $shouldStop = null): array {
+    $profiles = $knownProfiles;
+    $queue = [];
+    foreach (array_values(array_unique($urls)) as $url) {
+        if (!isset($profiles[$url])) $queue[] = $url;
+    }
+    if (!$queue) return $profiles;
+
+    $say = function (string $message) use ($log): void {
+        $log ? $log($message) : print($message . "\n");
+    };
+    $say('🔬 Comparing ' . count($queue) . ' candidate page template(s)…');
+
+    $multi = curl_multi_init();
+    $active = [];
+    $next = 0;
+    $concurrency = min(6, count($queue));
+
+    $startOne = function (string $url) use ($multi, &$active): void {
+        $ch = curl_init($url);
+        curl_setopt_array($ch, [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_FOLLOWLOCATION => true,
+            CURLOPT_MAXREDIRS      => 5,
+            CURLOPT_TIMEOUT        => 15,
+            CURLOPT_CONNECTTIMEOUT => 8,
+            CURLOPT_USERAGENT      => 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) '
+                                    . 'AppleWebKit/537.36 (KHTML, like Gecko) '
+                                    . 'Chrome/124.0.0.0 Safari/537.36',
+            CURLOPT_SSL_VERIFYPEER => true,
+            CURLOPT_ENCODING       => '',
+        ]);
+        curl_multi_add_handle($multi, $ch);
+        $id = is_object($ch) ? spl_object_id($ch) : (int)$ch;
+        $active[$id] = ['handle' => $ch, 'url' => $url];
+    };
+
+    while ($next < $concurrency && (!$shouldStop || !$shouldStop())) {
+        $startOne($queue[$next++]);
+    }
+
+    do {
+        if ($shouldStop && $shouldStop()) {
+            foreach ($active as $job) {
+                curl_multi_remove_handle($multi, $job['handle']);
+            }
+            $active = [];
+            break;
+        }
+        do {
+            $status = curl_multi_exec($multi, $running);
+        } while ($status === CURLM_CALL_MULTI_PERFORM);
+
+        while ($info = curl_multi_info_read($multi)) {
+            $ch = $info['handle'];
+            $id = is_object($ch) ? spl_object_id($ch) : (int)$ch;
+            $url = $active[$id]['url'];
+            $body = curl_multi_getcontent($ch);
+            $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            $group = $urlToGroup[$url] ?? 'Pages';
+
+            if ($info['result'] === CURLE_OK && $code < 400 && is_string($body)
+                && preg_match('/<(!doctype|html|head|body|main|section|article)\b/i', $body)) {
+                $profiles[$url] = template_profile_from_html($body, $url, $group);
+            } else {
+                $profiles[$url] = template_profile_from_url($url, $group);
+                $say("    ⚠  Could not inspect {$url}; using URL structure only.");
+            }
+
+            curl_multi_remove_handle($multi, $ch);
+            unset($active[$id]);
+            if ($next < count($queue) && (!$shouldStop || !$shouldStop())) {
+                $startOne($queue[$next++]);
+            }
+        }
+
+        if ($running > 0) {
+            $selected = curl_multi_select($multi, 0.5);
+            if ($selected === -1) usleep(10000);
+        }
+    } while ($running > 0 || $active);
+
+    curl_multi_close($multi);
+    return $profiles;
+}
+
+/** Greedy structural clustering with a deterministic candidate order. */
+function cluster_template_profiles(array $urls, array $profiles,
+                                   float $threshold = 0.72): array {
+    $clusters = [];
+    foreach ($urls as $url) {
+        $profile = $profiles[$url] ?? template_profile_from_url($url);
+        $bestIndex = null;
+        $bestSimilarity = -1.0;
+        foreach ($clusters as $index => $cluster) {
+            $sum = 0.0;
+            foreach ($cluster as $member) {
+                $sum += template_profile_similarity($profile, $profiles[$member]);
+            }
+            $similarity = $sum / count($cluster);
+            if ($similarity >= $threshold && $similarity > $bestSimilarity) {
+                $bestIndex = $index;
+                $bestSimilarity = $similarity;
+            }
+        }
+        if ($bestIndex === null) {
+            $clusters[] = [$url];
+        } else {
+            $clusters[$bestIndex][] = $url;
+        }
+    }
+    return $clusters;
+}
+
+/** Select a medoid, a structural counter-example, and an optional third outlier. */
+function select_cluster_representatives(array $cluster, array $profiles,
+                                        int $maximum): array {
+    if (count($cluster) <= 2 || count($cluster) <= $maximum) return $cluster;
+
+    $averageSimilarity = [];
+    foreach ($cluster as $url) {
+        $sum = 0.0;
+        foreach ($cluster as $other) {
+            if ($url === $other) continue;
+            $sum += template_profile_similarity($profiles[$url], $profiles[$other]);
+        }
+        $averageSimilarity[$url] = $sum / max(1, count($cluster) - 1);
+    }
+    uasort($averageSimilarity, fn(float $a, float $b): int => $b <=> $a);
+    $medoid = (string)array_key_first($averageSimilarity);
+    $selected = [$medoid];
+
+    $remaining = array_values(array_diff($cluster, $selected));
+    usort($remaining, function (string $a, string $b) use ($medoid, $profiles): int {
+        $aSimilarity = template_profile_similarity($profiles[$medoid], $profiles[$a]);
+        $bSimilarity = template_profile_similarity($profiles[$medoid], $profiles[$b]);
+        return $aSimilarity <=> $bSimilarity ?: strcmp($a, $b);
+    });
+    $selected[] = array_shift($remaining);
+
+    if ($maximum >= 3 && $remaining) {
+        $best = null;
+        $bestDistance = -1.0;
+        foreach ($remaining as $url) {
+            $nearest = 1.0;
+            foreach ($selected as $chosen) {
+                $nearest = min(
+                    $nearest,
+                    template_profile_similarity($profiles[$url], $profiles[$chosen])
+                );
+            }
+            $distance = 1.0 - $nearest;
+            if ($distance > $bestDistance) {
+                $best = $url;
+                $bestDistance = $distance;
+            }
+        }
+        // Two pages are enough when the cluster is extremely uniform.
+        if ($best !== null && $bestDistance >= 0.12) $selected[] = $best;
+    }
+
+    $order = array_flip($cluster);
+    usort($selected, fn(string $a, string $b): int => $order[$a] <=> $order[$b]);
+    return $selected;
+}
+
+/** Apply a global scan cap without allowing the first sitemap group to starve others. */
+function limit_urls_round_robin(array $urls, array $urlToGroup, ?int $maximum): array {
+    if ($maximum === null || count($urls) <= $maximum) return array_values($urls);
+
+    $queues = [];
+    foreach ($urls as $url) {
+        $queues[$urlToGroup[$url] ?? 'Other'][] = $url;
+    }
+    $selected = [];
+    while (count($selected) < $maximum) {
+        $added = false;
+        foreach ($queues as &$queue) {
+            if (!$queue) continue;
+            $selected[] = array_shift($queue);
+            $added = true;
+            if (count($selected) >= $maximum) break;
+        }
+        unset($queue);
+        if (!$added) break;
+    }
+    return $selected;
+}
+
+/**
+ * Reduce discovered pages to a transparent, template-aware representative set.
+ * Returns [selected URLs, selected group map, coverage metadata, profiles].
+ */
+function representative_sample(array $urls, array $urlToGroup, int $maximum,
+                               ?int $maxUrls = null, array $knownProfiles = [],
+                               ?callable $log = null,
+                               ?callable $shouldStop = null): array {
+    $groups = [];
+    foreach ($urls as $url) {
+        $groups[$urlToGroup[$url] ?? 'Other'][] = $url;
+    }
+
+    $candidates = [];
+    foreach ($groups as $groupUrls) {
+        foreach (representative_candidates($groupUrls) as $url) $candidates[$url] = true;
+    }
+    $profiles = fetch_template_profiles(
+        array_keys($candidates), $urlToGroup, $knownProfiles, $log, $shouldStop
+    );
+    foreach (array_keys($candidates) as $url) {
+        if (!isset($profiles[$url])) {
+            $profiles[$url] = template_profile_from_url(
+                $url, $urlToGroup[$url] ?? 'Pages'
+            );
+        }
+    }
+
+    $selected = [];
+    $coverageGroups = [];
+    foreach ($groups as $group => $groupUrls) {
+        if (count($groupUrls) <= $maximum) {
+            $groupSelected = $groupUrls;
+            $clusters = cluster_template_profiles($groupUrls, $profiles);
+        } else {
+            $groupCandidates = array_values(array_filter(
+                $groupUrls, fn(string $url): bool => isset($candidates[$url])
+            ));
+            $clusters = cluster_template_profiles($groupCandidates, $profiles);
+            $groupSelected = [];
+            foreach ($clusters as $cluster) {
+                array_push(
+                    $groupSelected,
+                    ...select_cluster_representatives($cluster, $profiles, $maximum)
+                );
+            }
+        }
+        $groupSelected = array_values(array_unique($groupSelected));
+        foreach ($groupSelected as $url) $selected[$url] = true;
+        $coverageGroups[$group] = [
+            'discovered' => count($groupUrls),
+            'selected'   => count($groupSelected),
+            'skipped'    => max(0, count($groupUrls) - count($groupSelected)),
+            'template_skipped' => max(0, count($groupUrls) - count($groupSelected)),
+            'limit_skipped' => 0,
+            'templates'  => count($clusters),
+        ];
+    }
+
+    $selectedUrls = array_values(array_filter(
+        $urls, fn(string $url): bool => isset($selected[$url])
+    ));
+    $representativeCount = count($selectedUrls);
+    $selectedUrls = limit_urls_round_robin($selectedUrls, $urlToGroup, $maxUrls);
+    $selectedSet = array_fill_keys($selectedUrls, true);
+    $selectedGroups = array_intersect_key($urlToGroup, $selectedSet);
+
+    // Reconcile group counts if the global cap removed representatives.
+    foreach ($coverageGroups as $group => &$stats) {
+        $beforeLimit = $stats['selected'];
+        $actual = 0;
+        foreach ($selectedUrls as $url) {
+            if (($urlToGroup[$url] ?? 'Other') === $group) $actual++;
+        }
+        $stats['selected'] = $actual;
+        $stats['skipped'] = max(0, $stats['discovered'] - $actual);
+        $stats['limit_skipped'] = max(0, $beforeLimit - $actual);
+    }
+    unset($stats);
+
+    $coverage = [
+        'enabled'       => true,
+        'discovered'    => count($urls),
+        'selected'      => count($selectedUrls),
+        'skipped'       => max(0, count($urls) - count($selectedUrls)),
+        'template_skipped' => max(0, count($urls) - $representativeCount),
+        'limit_skipped' => max(0, $representativeCount - count($selectedUrls)),
+        'content_types' => count($groups),
+        'templates'     => array_sum(array_column($coverageGroups, 'templates')),
+        'maximum'       => $maximum,
+        'groups'        => $coverageGroups,
+    ];
+    return [$selectedUrls, $selectedGroups, $coverage, $profiles];
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -758,10 +1256,10 @@ function aggregate(array $results): array {
         }
     }
 
-    $impactRank = ['critical'=>0,'serious'=>1,'moderate'=>2,'minor'=>3, null=>4];
+    $impactRank = ['critical'=>0,'serious'=>1,'moderate'=>2,'minor'=>3,''=>4];
     $cmp = function ($a, $b) use ($impactRank) {
         return $b['pages'] <=> $a['pages']
-            ?: ($impactRank[$a['impact']] ?? 5) <=> ($impactRank[$b['impact']] ?? 5)
+            ?: ($impactRank[(string)$a['impact']] ?? 5) <=> ($impactRank[(string)$b['impact']] ?? 5)
             ?: $b['elements'] <=> $a['elements'];
     };
     uasort($rules, $cmp);
@@ -833,6 +1331,11 @@ function build_snapshot(array $agg, array $meta): array {
         'tags'            => (string)($meta['tags'] ?? ''),
         'engine'          => $meta['engine'] ?? null,
         'pages'           => (int)($meta['pages'] ?? 0),
+        'representativeScan' => !empty($meta['sampling']['enabled']),
+        'discoveredPages' => (int)($meta['sampling']['discovered'] ?? $meta['pages'] ?? 0),
+        'skippedPages'    => (int)($meta['sampling']['skipped'] ?? 0),
+        'detectedTemplates' => isset($meta['sampling']['templates'])
+            ? (int)$meta['sampling']['templates'] : null,
         'pagesWithIssues' => (int)$agg['pagesWithIssues'],
         'cleanPages'      => (int)$agg['cleanPages'],
         'errorPages'      => (int)$agg['errorPages'],
@@ -1373,6 +1876,51 @@ function findings_by_severity(array $rules, int $cap = 5): string {
     return $html !== '' ? $html : '<p class="scope-empty">No issues found in this area.</p>';
 }
 
+/** Explain reduced scan scope whenever representative template sampling is active. */
+function sampling_coverage_section(array $sampling): string {
+    if (empty($sampling['enabled'])) return '';
+
+    $rows = '';
+    foreach (($sampling['groups'] ?? []) as $group => $stats) {
+        $groupEsc = htmlspecialchars((string)$group);
+        $discovered = (int)($stats['discovered'] ?? 0);
+        $templates = (int)($stats['templates'] ?? 0);
+        $selected = (int)($stats['selected'] ?? 0);
+        $templateSkipped = (int)($stats['template_skipped'] ?? $stats['skipped'] ?? 0);
+        $limitSkipped = (int)($stats['limit_skipped'] ?? 0);
+        $rows .= <<<HTML
+
+      <tr>
+        <td class="gname">$groupEsc</td>
+        <td>$discovered</td>
+        <td>$templates</td>
+        <td>$selected</td>
+        <td>$templateSkipped</td>
+        <td>$limitSkipped</td>
+      </tr>
+HTML;
+    }
+
+    $maximum = (int)($sampling['maximum'] ?? 3);
+    return <<<HTML
+
+<section class="sampling-coverage">
+  <div class="section-title">Representative Scan Coverage</div>
+  <div class="sampling-note">
+    <strong>Template-aware sampling is active.</strong>
+    Findings summarize the selected representative pages, not every discovered URL.
+    Up to $maximum structurally diverse pages were selected from each detected template.
+  </div>
+  <div class="table-wrap coverage-table">
+    <table>
+      <thead><tr><th>Content type</th><th>Discovered</th><th>Templates</th><th>Tested</th><th>Template duplicates</th><th>Scan limit</th></tr></thead>
+      <tbody>$rows</tbody>
+    </table>
+  </div>
+</section>
+HTML;
+}
+
 /** One-line plain-language verdict derived from the totals. */
 function verdict_line(array $agg): string {
     $total = (int)($agg['totals']['violations'] ?? 0);
@@ -1386,7 +1934,8 @@ function verdict_line(array $agg): string {
 
 function build_html(array $results, array $urlToGroup, array $agg,
                     string $sitemapUrl, string $generatedAt,
-                    string $tags, ?string $engine, ?array $diff = null): string {
+                    string $tags, ?string $engine, ?array $diff = null,
+                    array $sampling = []): string {
     $totalPages = count($results);
     $cat        = $agg['catTotals'] ?? ['code'=>[], 'design'=>[]];
 
@@ -1399,6 +1948,8 @@ function build_html(array $results, array $urlToGroup, array $agg,
     $designViol = (int)($cat['design']['violations'] ?? 0);
 
     $diffHtml  = $diff ? comparison_section($diff) : '';
+    $coverageHtml = sampling_coverage_section($sampling);
+    $pagesLabel = !empty($sampling['enabled']) ? 'Representative pages tested' : 'Pages tested';
     $sitemapEsc= htmlspecialchars($sitemapUrl);
     $tagsEsc   = htmlspecialchars($tags);
     $stdLabel  = htmlspecialchars(standard_label($tags));
@@ -1516,6 +2067,11 @@ function build_html(array $results, array $urlToGroup, array $agg,
            font-size: 0.85rem; color: var(--muted); }
   .table-wrap { overflow-x: auto; border-radius: 12px; background: var(--bg);
                 border: 1px solid var(--line); margin-top: 4px; }
+  .sampling-coverage { margin: 6px 0 26px; }
+  .sampling-note { background: var(--accent-tint); border: 1px solid var(--accent-line);
+                   border-radius: 10px; padding: 10px 14px; margin: 8px 0 10px;
+                   color: var(--body); font-size: .86rem; }
+  .coverage-table td.gname { font-weight: 600; color: var(--ink); }
   table  { width: 100%; border-collapse: collapse; font-size: 0.77rem; color: var(--body); }
   th, td { padding: 8px 10px; text-align: center; border-bottom: 1px solid var(--line); }
   th     { background: var(--bg-soft); color: var(--muted); font-weight: 600;
@@ -1593,7 +2149,7 @@ function build_html(array $results, array $urlToGroup, array $agg,
     <div class="rm-value"><a href="$sitemapEsc" target="_blank" rel="noopener">$sitemapEsc</a></div>
   </div>
   <div class="rm-item">
-    <div class="rm-label">Pages tested</div>
+    <div class="rm-label">$pagesLabel</div>
     <div class="rm-value">$totalPages</div>
   </div>
   <div class="rm-item">
@@ -1609,6 +2165,8 @@ function build_html(array $results, array $urlToGroup, array $agg,
     <div class="rm-value">$generatedAt</div>
   </div>
 </div>
+
+$coverageHtml
 
 $diffHtml
 
@@ -1699,7 +2257,8 @@ HTML;
 
 function build_client_html(array $results, array $urlToGroup, array $agg,
                     string $sitemapUrl, string $generatedAt,
-                    string $tags, ?string $engine, ?array $diff = null): string {
+                    string $tags, ?string $engine, ?array $diff = null,
+                    array $sampling = []): string {
     $totalPages = count($results);
     $cat        = $agg['catTotals'] ?? ['code'=>[], 'design'=>[]];
 
@@ -1716,6 +2275,8 @@ function build_client_html(array $results, array $urlToGroup, array $agg,
     $designViol    = (int)($cat['design']['violations'] ?? 0);
 
     $diffHtml  = $diff ? comparison_section($diff, true) : '';
+    $coverageHtml = sampling_coverage_section($sampling);
+    $pagesLabel = !empty($sampling['enabled']) ? 'Representative pages tested' : 'Pages tested';
     $sitemapEsc= htmlspecialchars($sitemapUrl);
     $tagsEsc   = htmlspecialchars($tags);
     $stdLabel  = htmlspecialchars(standard_label($tags));
@@ -1860,6 +2421,11 @@ function build_client_html(array $results, array $urlToGroup, array $agg,
            font-size: 0.85rem; color: var(--muted); }
   .table-wrap { overflow-x: auto; border-radius: 12px; background: var(--bg);
                 border: 1px solid var(--line); margin-top: 4px; }
+  .sampling-coverage { margin: 6px 0 26px; }
+  .sampling-note { background: var(--accent-tint); border: 1px solid var(--accent-line);
+                   border-radius: 10px; padding: 10px 14px; margin: 8px 0 10px;
+                   color: var(--body); font-size: .86rem; }
+  .coverage-table td.gname { font-weight: 600; color: var(--ink); }
   table  { width: 100%; border-collapse: collapse; font-size: 0.77rem; color: var(--body); }
   th, td { padding: 8px 10px; text-align: center; border-bottom: 1px solid var(--line); }
   th     { background: var(--bg-soft); color: var(--muted); font-weight: 600;
@@ -1939,7 +2505,7 @@ function build_client_html(array $results, array $urlToGroup, array $agg,
     <div class="rm-value"><a href="$sitemapEsc" target="_blank" rel="noopener">$sitemapEsc</a></div>
   </div>
   <div class="rm-item">
-    <div class="rm-label">Pages tested</div>
+    <div class="rm-label">$pagesLabel</div>
     <div class="rm-value">$totalPages</div>
   </div>
   <div class="rm-item">
@@ -1955,6 +2521,8 @@ function build_client_html(array $results, array $urlToGroup, array $agg,
     <div class="rm-value">$generatedAt</div>
   </div>
 </div>
+
+$coverageHtml
 
 $diffHtml
 
@@ -2181,14 +2749,23 @@ function main(array $argv): void {
 
     // 0/1 — Discover pages: from the XML sitemap, or by crawling the site.
     $startUrl = $args['sitemap'];
+    $representatives = $args['representatives-per-template'];
+    $templateProfiles = [];
     if ($args['crawl']) {
         // Forced crawl — skip sitemap detection entirely.
-        [$urls, $urlToGroup] = crawl_site($startUrl, $args['max-urls'], $args['crawl-depth']);
+        [$urls, $urlToGroup, $templateProfiles] = crawl_site(
+            $startUrl,
+            $representatives > 0 ? null : $args['max-urls'],
+            $args['crawl-depth']
+        );
     } else {
         $resolved = discover_sitemap($startUrl);
         if ($resolved !== null) {
             $args['sitemap'] = $resolved;
-            [$urls, $urlToGroup] = collect_urls($resolved, $args['max-urls']);
+            [$urls, $urlToGroup] = collect_urls(
+                $resolved,
+                $representatives > 0 ? null : $args['max-urls']
+            );
         } else {
             $urls = [];
             $urlToGroup = [];
@@ -2197,7 +2774,11 @@ function main(array $argv): void {
         if (!$urls) {
             fwrite(STDERR, "ℹ  No usable sitemap for '{$startUrl}' — falling back to an HTML crawl.\n");
             $args['sitemap'] = $startUrl;
-            [$urls, $urlToGroup] = crawl_site($startUrl, $args['max-urls'], $args['crawl-depth']);
+            [$urls, $urlToGroup, $templateProfiles] = crawl_site(
+                $startUrl,
+                $representatives > 0 ? null : $args['max-urls'],
+                $args['crawl-depth']
+            );
         }
     }
 
@@ -2205,6 +2786,38 @@ function main(array $argv): void {
         fwrite(STDERR, "❌  No page URLs found. The site may be unreachable, "
             . "or it may block automated requests.\n");
         exit(1);
+    }
+
+    $discoveredCount = count($urls);
+    if ($representatives > 0) {
+        echo "🧩  Discovered {$discoveredCount} pages. Comparing page templates …\n";
+        [$urls, $urlToGroup, $sampling] = representative_sample(
+            $urls,
+            $urlToGroup,
+            $representatives,
+            $args['max-urls'],
+            $templateProfiles
+        );
+        echo '   Selected ' . count($urls) . ' representative page'
+           . (count($urls) === 1 ? '' : 's') . '; skipped '
+           . $sampling['template_skipped'] . ' same-template page'
+           . ($sampling['template_skipped'] === 1 ? '' : 's')
+           . ($sampling['limit_skipped'] > 0
+                ? ' and ' . $sampling['limit_skipped'] . ' additional page'
+                  . ($sampling['limit_skipped'] === 1 ? '' : 's') . ' due to the scan limit'
+                : '')
+           . ".\n\n";
+    } else {
+        $sampling = [
+            'enabled' => false,
+            'discovered' => $discoveredCount,
+            'selected' => count($urls),
+            'skipped' => max(0, $discoveredCount - count($urls)),
+            'content_types' => count(array_unique(array_values($urlToGroup))),
+            'templates' => null,
+            'maximum' => 0,
+            'groups' => [],
+        ];
     }
 
     // 2 — Scan with axe-core (Node runner)
@@ -2233,6 +2846,7 @@ function main(array $argv): void {
             $diff = compare_snapshots($base, build_snapshot($agg, [
                 'generatedAt' => $generatedAt, 'sitemap' => $args['sitemap'],
                 'tags' => $args['tags'], 'engine' => $engine, 'pages' => count($results),
+                'sampling' => $sampling,
             ]));
         } else {
             fwrite(STDERR, "⚠  Could not read baseline snapshot '{$args['compare']}' — skipping comparison.\n");
@@ -2242,7 +2856,7 @@ function main(array $argv): void {
     // 4 — HTML report (detailed developer view)
     file_put_contents($args['output'],
         build_html($results, $urlToGroup, $agg, $args['sitemap'],
-                   $generatedAt, $args['tags'], $engine, $diff));
+                   $generatedAt, $args['tags'], $engine, $diff, $sampling));
     echo "✅  HTML report → {$args['output']}\n";
 
     // 5 — CSV
@@ -2255,6 +2869,7 @@ function main(array $argv): void {
             build_snapshot($agg, [
                 'generatedAt' => $generatedAt, 'sitemap' => $args['sitemap'],
                 'tags' => $args['tags'], 'engine' => $engine, 'pages' => count($results),
+                'sampling' => $sampling,
             ]), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
         echo "✅  Snapshot    → {$args['snapshot']}\n";
     }
@@ -2267,7 +2882,7 @@ function main(array $argv): void {
         $clientTmp = preg_replace('/\.html?$/i', '', $args['output']) . '.client.html';
         file_put_contents($clientTmp,
             build_client_html($results, $urlToGroup, $agg, $args['sitemap'],
-                              $generatedAt, $args['tags'], $engine, $diff));
+                              $generatedAt, $args['tags'], $engine, $diff, $sampling));
         if (render_pdf($clientTmp, $args['pdf'], $args['node'], $script)) {
             echo "✅  PDF export  → {$args['pdf']}\n";
         } else {
@@ -2281,8 +2896,9 @@ function main(array $argv): void {
     if ($diff !== null) print_diff($diff);
 }
 
-// Run as a CLI tool only. When this file is require()d (e.g. by the web
-// frontend in web/) we expose the functions above without auto-running.
-if (PHP_SAPI === 'cli') {
+// Only auto-run when executed directly from the CLI. When this file is
+// included (e.g. by the web UI or regression tests) expose the functions only.
+if (PHP_SAPI === 'cli' && isset($argv[0])
+    && realpath($argv[0]) === realpath(__FILE__)) {
     main($argv);
 }

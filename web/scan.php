@@ -81,6 +81,13 @@ if (!preg_match('/^[A-Za-z0-9\-]{8,64}$/', $baseline)) {
     $baseline = null;
 }
 
+$representatives = isset($_GET['representative-scan'])
+    ? (int)($_GET['representatives-per-template'] ?? 3)
+    : 0;
+if (!in_array($representatives, [0, 2, 3], true)) {
+    fail('Representatives per template must be 2 or 3.');
+}
+
 $args = [
     'sitemap'          => $sitemap,
     'tags'             => 'wcag2a,wcag2aa,wcag21a,wcag21aa,wcag22aa,best-practice',
@@ -91,6 +98,7 @@ $args = [
     'timeout'          => max(1000, min(120000, (int)($_GET['timeout'] ?? 30000))),
     'node'             => 'node',
     'runner'           => dirname(__DIR__) . '/axe-runner.js',
+    'representatives-per-template' => $representatives,
 ];
 
 // --standard overrides --tags (same rules as the CLI parse_args)
@@ -125,6 +133,7 @@ $crawl   = isset($_GET['crawl']) && $_GET['crawl'] !== '0';
 $startUrl = $args['sitemap'];
 $urls = [];
 $urlToGroup = [];
+$templateProfiles = [];
 
 try {
     if (!$crawl) {
@@ -138,7 +147,10 @@ try {
             $args['sitemap'] = $resolved;
             sse('status', ['message' => 'Crawling the sitemap…']);
             ob_start();
-            [$urls, $urlToGroup] = collect_urls($resolved, $args['max-urls']);
+            [$urls, $urlToGroup] = collect_urls(
+                $resolved,
+                $representatives > 0 ? null : $args['max-urls']
+            );
             ob_end_clean();
         }
     }
@@ -149,7 +161,11 @@ try {
             ? 'Crawling the site to discover pages…'
             : 'No sitemap found — crawling the site to discover pages…']);
         ob_start();
-        [$urls, $urlToGroup] = crawl_site($startUrl, $args['max-urls'], 0);
+        [$urls, $urlToGroup, $templateProfiles] = crawl_site(
+            $startUrl,
+            $representatives > 0 ? null : $args['max-urls'],
+            0
+        );
         ob_end_clean();
     }
 } catch (Throwable $e) {
@@ -159,6 +175,43 @@ try {
 if (!$urls) {
     fail('No page URLs found. The site may be unreachable, block automated '
        . 'requests, or have no crawlable links. Try a sitemap URL directly.');
+}
+
+$discoveredCount = count($urls);
+if ($representatives > 0) {
+    sse('status', ['message' =>
+        "Discovered {$discoveredCount} pages. Comparing page templates…"]);
+    [$urls, $urlToGroup, $sampling] = representative_sample(
+        $urls,
+        $urlToGroup,
+        $representatives,
+        $args['max-urls'],
+        $templateProfiles,
+        function (string $message): void {
+            sse('status', ['message' => trim($message)]);
+        }
+    );
+    sse('status', ['message' =>
+        'Selected ' . count($urls) . ' representative page'
+        . (count($urls) === 1 ? '' : 's') . '; skipped '
+        . $sampling['template_skipped'] . ' same-template page'
+        . ($sampling['template_skipped'] === 1 ? '' : 's')
+        . ($sampling['limit_skipped'] > 0
+            ? ' and ' . $sampling['limit_skipped'] . ' additional page'
+              . ($sampling['limit_skipped'] === 1 ? '' : 's') . ' due to the scan limit'
+            : '')
+        . '.']);
+} else {
+    $sampling = [
+        'enabled' => false,
+        'discovered' => $discoveredCount,
+        'selected' => count($urls),
+        'skipped' => max(0, $discoveredCount - count($urls)),
+        'content_types' => count(array_unique(array_values($urlToGroup))),
+        'templates' => null,
+        'maximum' => 0,
+        'groups' => [],
+    ];
 }
 
 $total = count($urls);
@@ -189,6 +242,7 @@ sse('status', ['message' => "Found {$total} page" . ($total === 1 ? '' : 's') . 
 });
 
 $stopped = $stopped ?? false;
+if ($stopped) $sampling['scan_stopped'] = true;
 
 // Preserve sitemap order
 $results = [];
@@ -220,6 +274,7 @@ $jsonRel = "reports/{$id}.json";
 $snapshot = build_snapshot($agg, [
     'generatedAt' => $generatedAt, 'sitemap' => $args['sitemap'],
     'tags' => $args['tags'], 'engine' => $engine, 'pages' => count($results),
+    'sampling' => $sampling,
 ]);
 $diff = null;
 $comparedTo = null;
@@ -235,7 +290,7 @@ if ($baseline !== null && is_file(__DIR__ . "/reports/{$baseline}.json")) {
 // developer view; the downloadable PDF is the concise client view.
 file_put_contents(__DIR__ . '/' . $htmlRel,
     build_html($results, $urlToGroup, $agg, $args['sitemap'],
-               $generatedAt, $args['tags'], $engine, $diff));
+               $generatedAt, $args['tags'], $engine, $diff, $sampling));
 file_put_contents(__DIR__ . '/' . $jsonRel,
     json_encode($snapshot, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
 
@@ -248,7 +303,7 @@ if (!$stopped) {
     $clientPath = __DIR__ . "/reports/{$id}.client.html";
     file_put_contents($clientPath,
         build_client_html($results, $urlToGroup, $agg, $args['sitemap'],
-                          $generatedAt, $args['tags'], $engine, $diff));
+                          $generatedAt, $args['tags'], $engine, $diff, $sampling));
     $pdfOk = render_pdf(
         $clientPath,
         __DIR__ . '/' . $pdfRel,
@@ -276,6 +331,10 @@ $donePayload = [
         'minor'           => $t['minor'],
         'violations'      => $t['violations'],
         'engine'          => $engine,
+        'representativeScan' => !empty($sampling['enabled']),
+        'discoveredPages' => (int)$sampling['discovered'],
+        'templateSkippedPages' => (int)($sampling['template_skipped'] ?? 0),
+        'limitSkippedPages' => (int)($sampling['limit_skipped'] ?? 0),
     ],
 ];
 

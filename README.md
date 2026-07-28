@@ -4,6 +4,8 @@ Audit the accessibility of **every page of a website** against WCAG, in parallel
 
 Point it at a website address and it **finds the XML sitemap automatically** (via `robots.txt` and the usual locations); if there isn't one, it **crawls the site's links** instead — or give it a sitemap URL directly. Works with **WordPress (Yoast SEO)**, **Shopify**, and any site, sitemap or not.
 
+For large publishing or commerce sites, an optional **representative template scan** compares lightweight page structure first and audits only two or three diverse pages per detected template.
+
 ## How it works
 
 Accessibility rules only mean anything against a **rendered** page, so this tool is split in two:
@@ -36,6 +38,11 @@ php accessibility_scanner.php --url=https://example.com --crawl
 
 # 2d. Track improvement — compare against a previous run's snapshot
 php accessibility_scanner.php --url=https://example.com --compare=last-run.json
+
+# 2e. Large content site — scan representative templates
+php accessibility_scanner.php \
+  --sitemap=https://example.com/sitemap_index.xml \
+  --representatives-per-template=3
 ```
 
 > Every run also writes a small **JSON snapshot** next to the HTML report (e.g.
@@ -70,6 +77,7 @@ In the browser you can:
 - **Open Full Report** — the detailed developer HTML (shown inline and openable in a new tab).
 - **Download PDF** — the concise, client-ready report.
 - **Crawl the site directly** (checkbox) when there's no sitemap, and **Compare against a previous run** (dropdown) to measure improvement.
+- **Scan representative templates only** on large sites, with up to two or three structurally diverse pages per detected template.
 
 Defaults to **WCAG 2.2 AA**. It reuses the exact same engine as the CLI — `accessibility_scanner.php` + `axe-runner.js` — so results are identical. Reports and per-run JSON snapshots are written to `web/reports/` (git-ignored); the snapshots populate the compare dropdown.
 
@@ -93,11 +101,12 @@ No Composer, no Deque account, no API key.
 | `--sitemap` | *(required)* | A sitemap index, any child sitemap, **or a plain site URL** whose sitemap is auto-discovered (with crawl fallback) |
 | `--url` | — | Alias for `--sitemap`: a site URL to auto-discover the sitemap from |
 | `--crawl` | off | Skip sitemap detection and discover pages by **crawling** same-origin links from the start URL (used automatically when no sitemap is found) |
-| `--crawl-depth` | `0` | Limit crawl link depth (`0` = unlimited, bounded by `--max-urls`, or 2000 pages when unset) |
+| `--crawl-depth` | `0` | Limit crawl link depth (`0` = unlimited, bounded by `--max-urls` for full scans or the 2000-page safety cap during representative discovery) |
 | `--standard` | `wcag22aa` | Preset that sets the rule tags: `wcag2a`, `wcag2aa`, `wcag21a`, `wcag21aa`, `wcag22aa`, `section508` |
 | `--tags` | *(see below)* | Explicit axe-core tag list, overrides `--standard` |
 | `--no-best-practice` | off | Drop the `best-practice` tag (test only formal WCAG rules) |
 | `--max-urls` | all | Cap pages tested — useful for a trial run |
+| `--representatives-per-template` | `0` | `0` scans every discovered page. `2` or `3` enables template-aware sampling with that maximum number of structurally diverse pages per detected template |
 | `--concurrency` | `4` | Pages scanned in parallel |
 | `--timeout` | `30000` | Per-page load timeout, in milliseconds |
 | `--node` | `node` | Path to the Node.js binary |
@@ -123,19 +132,36 @@ Each page is fully rendered in a real browser tab and then analysed, so a scan i
 
 Unlike API-based tools there is **no daily quota or rate limit** — everything runs locally.
 
+## Representative template scans
+
+Representative scanning is opt-in, so existing scans continue to test every discovered page. When enabled, the scanner:
+
+1. Groups URLs initially by sitemap content type. Crawl fallback prefers CMS and HTML metadata, then falls back to the first path segment.
+2. Chooses up to twelve deterministic candidates across each group using sitemap position, URL depth and length, plus a stable hash distribution.
+3. Fetches candidate HTML with lightweight requests. When crawl fallback already downloaded a page, its fingerprint is reused.
+4. Fingerprints CMS template/body markers and normalized structural features such as landmarks, headings, forms, tables, media and reusable components. Page copy and generated IDs are ignored.
+5. Clusters similar structures and selects the most typical page, a structural counter-example and, when useful, a third representative.
+
+The limit applies per **detected template**, not blindly per sitemap group. Standard, contact and landing-page templates inside one `page-sitemap.xml`, for example, remain separate clusters.
+
+`--max-urls` is applied after representative selection and distributed round-robin across content types. During crawl fallback, discovery continues independently of representative selection up to the existing 2000-page safety cap.
+
+Sampled reports show discovered, tested and skipped counts plus coverage per content type. Their findings describe the selected representative pages, not every URL. Use `--representatives-per-template=0` or turn the web option off whenever a complete per-URL audit is required.
+
 ## Report contents
 
 Every scan produces **two views**, plus machine-readable exports.
 
 ### Detailed HTML report — for developers (`--output`, "Open Full Report")
 
-Findings are split into two tabs — **Code related** (issues fixable in markup/templates) and **Design related** (colour-contrast, which needs design decisions). Each tab contains:
+When representative sampling is enabled, its coverage table appears before the findings. Findings are then split into two tabs — **Code related** (issues fixable in markup/templates) and **Design related** (colour-contrast, which needs design decisions). The reports contain:
 
-1. **Summary** — element instances by impact (Critical / Serious / Moderate / Minor), pages affected, and unique failing rules.
-2. **Top Issues** — every failing rule ranked by pages affected, with impact badge, affected-pages bar, total elements, and a link to the Deque University fix guide.
-3. **By Sitemap Group** — issues per content type (Posts, Pages, Products, Collections, …).
-4. **Needs Manual Review** — axe "incomplete" results the engine couldn't decide automatically.
-5. **Results** — every page with its per-impact counts (sortable columns; click a row to expand its violations with a sample selector).
+1. **Representative Scan Coverage** — when sampling is enabled, discovered/tested/skipped totals and detected-template counts per content type.
+2. **Summary** — element instances by impact (Critical / Serious / Moderate / Minor), pages affected, and unique failing rules.
+3. **Top Issues** — every failing rule ranked by pages affected, with impact badge, affected-pages bar, total elements, and a link to the Deque University fix guide.
+4. **By Sitemap Group** — issues per content type (Posts, Pages, Products, Collections, …).
+5. **Needs Manual Review** — axe "incomplete" results the engine couldn't decide automatically.
+6. **Results** — every tested page with its per-impact counts (sortable columns; click a row to expand its violations with a sample selector).
 
 ### Client PDF — for clients (`--pdf`, "Download PDF")
 
@@ -190,9 +216,16 @@ accessibility-bulk-scanner/
 │   ├── reports.php             # lists saved snapshots for the compare dropdown
 │   └── reports/                # generated reports + JSON snapshots (git-ignored)
 ├── package.json                # Node dependencies
+├── tests/                      # lightweight PHP regression tests
 ├── README.md
 ├── LICENSE                     # MIT
 └── .gitignore
+```
+
+Run the template-sampling regression suite with:
+
+```bash
+php tests/template_sampling_test.php
 ```
 
 ## Related
