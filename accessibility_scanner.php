@@ -1206,7 +1206,7 @@ function aggregate(array $results): array {
             'violations'=>0,'incomplete'=>0];
     $pagesWithIssues = 0; $cleanPages = 0; $errorPages = 0; $okPages = 0;
 
-    // rule id => [help, impact, helpUrl, category, pages, elements]
+    // rule id => [help, impact, helpUrl, category, pages, elements, urls]
     $rules = [];
     $review = [];
 
@@ -1232,11 +1232,15 @@ function aggregate(array $results): array {
             $cat = rule_category($id);
             $imp = $v['impact'];
             $n   = (int)($v['nodeCount'] ?? 1);
+            $pageUrl = (string)($r['url'] ?? '');
             if (!isset($rules[$id])) {
                 $rules[$id] = ['help'=>$v['help'],'impact'=>$imp,'helpUrl'=>$v['helpUrl'],
-                               'category'=>$cat,'pages'=>0,'elements'=>0];
+                               'category'=>$cat,'pages'=>0,'elements'=>0,'urls'=>[]];
             }
-            $rules[$id]['pages']++;
+            if (!isset($rules[$id]['urls'][$pageUrl])) {
+                $rules[$id]['urls'][$pageUrl] = true;
+                $rules[$id]['pages']++;
+            }
             $rules[$id]['elements'] += $n;
             if (isset($catTotals[$cat][$imp])) $catTotals[$cat][$imp] += $n;
             $catTotals[$cat]['violations'] += $n;
@@ -1257,13 +1261,18 @@ function aggregate(array $results): array {
     }
 
     $impactRank = ['critical'=>0,'serious'=>1,'moderate'=>2,'minor'=>3,''=>4];
-    $cmp = function ($a, $b) use ($impactRank) {
+    $ruleCmp = function ($a, $b) use ($impactRank) {
+        return ($impactRank[(string)$a['impact']] ?? 5) <=> ($impactRank[(string)$b['impact']] ?? 5)
+            ?: $b['pages'] <=> $a['pages']
+            ?: $b['elements'] <=> $a['elements'];
+    };
+    $reviewCmp = function ($a, $b) use ($impactRank) {
         return $b['pages'] <=> $a['pages']
             ?: ($impactRank[(string)$a['impact']] ?? 5) <=> ($impactRank[(string)$b['impact']] ?? 5)
             ?: $b['elements'] <=> $a['elements'];
     };
-    uasort($rules, $cmp);
-    uasort($review, $cmp);
+    uasort($rules, $ruleCmp);
+    uasort($review, $reviewCmp);
 
     // Split the sorted rule map by category (order preserved).
     $codeRules = array_filter($rules, fn ($a) => $a['category'] === 'code');
@@ -1472,7 +1481,7 @@ CARD;
     return "<div class=\"cards\">$html</div>";
 }
 
-/** A ranked rule table for one issue set (rules already sorted), or an empty note. */
+/** A ranked rule table with an affected-page dropdown for every failing rule. */
 function issues_table(array $rules, int $totalPages, string $emptyMsg): string {
     if (!$rules) {
         return "<p class=\"scope-empty\">$emptyMsg</p>";
@@ -1488,16 +1497,33 @@ function issues_table(array $rules, int $totalPages, string $emptyMsg): string {
         $pct    = round($a['pages'] / max(1, $totalPages) * 100);
         $barW   = max(2, $pct);
         $color  = impact_color($a['impact']);
+        $pageItems = '';
+        foreach (array_keys($a['urls'] ?? []) as $pageUrl) {
+            if ($pageUrl === '') continue;
+            $pageUrlEsc = htmlspecialchars($pageUrl);
+            $pageLabel = htmlspecialchars((string)preg_replace('#^https?://#', '', $pageUrl));
+            $pageItems .= "<li><a href=\"$pageUrlEsc\" target=\"_blank\" rel=\"noopener\">"
+                        . "$pageLabel</a></li>";
+        }
+        $pageCount = (int)$a['pages'];
+        $pageWord = $pageCount === 1 ? 'page' : 'pages';
+        $pageDropdown = $pageItems === '' ? '' : <<<HTML
+<details class="affected-pages">
+  <summary>View $pageCount affected $pageWord</summary>
+  <ul class="affected-page-list">$pageItems</ul>
+</details>
+HTML;
         $rows .= "<tr>"
                . "<td class=\"opp-title\">$title<div class=\"rule-id\">$idEsc</div></td>"
-               . "<td>" . impact_badge($a['impact']) . "</td>"
-               . "<td><div class=\"pgbar\"><div class=\"pgfill\" style=\"width:{$barW}%;background:$color\"></div>"
-               . "<span class=\"pgtext\">{$a['pages']}/{$totalPages} ({$pct}%)</span></div></td>"
-               . "<td>{$a['elements']}</td></tr>";
+               . "<td class=\"impact-cell\" data-label=\"Impact\">" . impact_badge($a['impact']) . "</td>"
+               . "<td class=\"pages-cell\" data-label=\"Pages affected\"><div class=\"pgbar\"><div class=\"pgfill\" style=\"width:{$barW}%;background:$color\"></div>"
+               . "<span class=\"pgtext\">{$a['pages']}/{$totalPages} ({$pct}%)</span></div>"
+               . "$pageDropdown</td>"
+               . "<td class=\"elements-cell\" data-label=\"Total elements\">{$a['elements']}</td></tr>";
     }
     return <<<HTML
 <div class="table-wrap" style="margin-top:10px">
-  <table>
+  <table class="issues-table">
     <thead>
       <tr><th style="text-align:left">Rule</th><th>Impact</th>
           <th>Pages affected</th><th>Total elements</th></tr>
@@ -1510,11 +1536,10 @@ HTML;
 
 /**
  * One full tab panel for a category ('code' or 'design'), composing every
- * section — summary cards, rules table, by-sitemap-group, needs-manual-review
- * and the per-page results — all filtered to that category.
+ * section — summary cards, rules table and needs-manual-review — all filtered
+ * to that category.
  */
-function tab_panel(string $category, array $agg, array $results,
-                   array $urlToGroup, int $totalPages, bool $active): string {
+function tab_panel(string $category, array $agg, int $totalPages, bool $active): string {
     $cat     = $agg['catTotals'][$category] ?? [];
     $rules   = $category === 'design' ? ($agg['designRules'] ?? []) : ($agg['codeRules'] ?? []);
     $pwi     = (int)($cat['pagesWithIssues'] ?? 0);
@@ -1533,9 +1558,7 @@ function tab_panel(string $category, array $agg, array $results,
 
     $cards   = impact_cards($cat);
     $table   = issues_table($rules, $totalPages, $emptyRules);
-    $group   = group_breakdown($results, $urlToGroup, $category);
     $review  = review_table($agg, $totalPages, $category);
-    $detail  = results_section($results, $urlToGroup, $category);
 
     $hidden = $active ? '' : ' hidden';
     return <<<HTML
@@ -1549,11 +1572,9 @@ function tab_panel(string $category, array $agg, array $results,
     <span><strong>$uniq</strong> unique rules</span>$errLine
   </div>
 
-  <div class="section-title">Top Issues (by pages affected)</div>
+  <div class="section-title">Top Issues (by impact)</div>
   $table
-  $group
   $review
-  $detail
 </section>
 HTML;
 }
@@ -1583,157 +1604,6 @@ function review_table(array $agg, int $totalPages, string $category): string {
   <table>
     <thead><tr><th style="text-align:left">Check</th>
         <th>Pages affected</th><th>Total elements</th></tr></thead>
-    <tbody>$rows</tbody>
-  </table>
-</div>
-HTML;
-}
-
-function group_breakdown(array $results, array $urlToGroup, string $category): string {
-    $groups = [];
-    $anyIssues = false;
-    foreach ($results as $r) {
-        if (empty($r['ok'])) continue;
-        $g = $urlToGroup[$r['url']] ?? 'Other';
-        if (!isset($groups[$g])) {
-            $groups[$g] = ['pages'=>0,'violations'=>0,'critical'=>0,'serious'=>0];
-        }
-        $groups[$g]['pages']++;
-        // Tally only this category's violations (element instances) for the group.
-        foreach (($r['violations'] ?? []) as $v) {
-            if (rule_category($v['id']) !== $category) continue;
-            $n = (int)($v['nodeCount'] ?? 1);
-            $groups[$g]['violations'] += $n;
-            if ($v['impact'] === 'critical') $groups[$g]['critical'] += $n;
-            elseif ($v['impact'] === 'serious') $groups[$g]['serious'] += $n;
-            $anyIssues = true;
-        }
-    }
-    if (count($groups) <= 1 || !$anyIssues) return '';
-    ksort($groups);
-
-    $rows = '';
-    foreach ($groups as $g => $d) {
-        $gEsc = htmlspecialchars($g);
-        $avg  = $d['pages'] ? round($d['violations'] / $d['pages'], 1) : 0;
-        $avgColor = $avg == 0 ? '#24824a' : ($avg <= 5 ? '#a9761b' : '#c23a2c');
-        $rows .= "<tr><td class=\"gname\">$gEsc</td><td>{$d['pages']}</td>"
-               . "<td>{$d['violations']}</td>"
-               . "<td>" . count_badge($d['critical'], impact_text_color('critical')) . "</td>"
-               . "<td>" . count_badge($d['serious'], impact_text_color('serious')) . "</td>"
-               . "<td><span style=\"color:$avgColor;font-weight:700\">$avg</span></td></tr>";
-    }
-    return <<<HTML
-
-<div class="section-title">By Sitemap Group</div>
-<div class="table-wrap" style="margin-top:10px">
-  <table>
-    <thead><tr><th>Sitemap group</th><th>Pages</th><th>Total issues</th>
-        <th>Critical</th><th>Serious</th><th>Avg / page</th></tr></thead>
-    <tbody>$rows</tbody>
-  </table>
-</div>
-HTML;
-}
-
-/**
- * Unified per-page results table. Every page is one row showing its impact
- * counts; rows that have violations are clickable and expand an inline detail
- * row listing each issue (the old "Issues Per Page" view, folded in here).
- */
-function results_section(array $results, array $urlToGroup, string $category): string {
-    $hasGroups = count(array_unique(array_values($urlToGroup))) > 1;
-    $groupHead = $hasGroups ? '<th class="th-left" onclick="sortTable(this)">Group</th>' : '';
-    $colspan   = $hasGroups ? 9 : 8;   // every column, for the detail row
-    $rank = ['critical'=>0,'serious'=>1,'moderate'=>2,'minor'=>3];
-    $rows = '';
-    $i = 0;
-    foreach ($results as $r) {
-        $i++;
-        $url    = $r['url'];
-        $urlEsc = htmlspecialchars($url);
-        $short  = htmlspecialchars(preg_replace('#^https?://#', '', $url));
-        $shortLc= htmlspecialchars(strtolower(preg_replace('#^https?://#', '', $url)));
-        $gName  = htmlspecialchars($urlToGroup[$url] ?? '');
-        $g      = $hasGroups ? "<td class=\"gname\" data-sort=\"$gName\">$gName</td>" : '';
-
-        if (empty($r['ok'])) {
-            $err = htmlspecialchars(mb_substr((string)($r['error'] ?? 'error'), 0, 120));
-            $rows .= "<tr class=\"error-row\"><td class=\"num\" data-sort=\"$i\">$i</td>"
-                   . "<td class=\"url-cell\" data-sort=\"$shortLc\"><a href=\"$urlEsc\" target=\"_blank\" rel=\"noopener\">$short</a></td>"
-                   . "$g<td colspan=\"6\" style=\"color:#c23a2c;font-size:0.72rem;text-align:left\">⚠ $err</td></tr>";
-            continue;
-        }
-
-        // Category-filtered per-page tallies (element instances).
-        $viol = array_values(array_filter($r['violations'] ?? [],
-            fn($v) => rule_category($v['id']) === $category));
-        $cnts = ['critical'=>0,'serious'=>0,'moderate'=>0,'minor'=>0];
-        $total = 0;
-        foreach ($viol as $v) {
-            $n = (int)($v['nodeCount'] ?? 1);
-            $total += $n;
-            if (isset($cnts[$v['impact']])) $cnts[$v['impact']] += $n;
-        }
-        $incomplete = 0;
-        foreach (($r['incomplete'] ?? []) as $v) {
-            if (rule_category($v['id']) === $category) $incomplete += (int)($v['nodeCount'] ?? 1);
-        }
-        $cell = fn($k, $col) => '<td data-sort="' . $cnts[$k] . '">'
-            . count_badge($cnts[$k], $col) . '</td>';
-        $totColor = $total === 0 ? '#24824a' : '#1a1a1a';
-
-        // Per-page issue list (shown in the expandable detail row).
-        usort($viol, fn($a, $b) =>
-            ($rank[$a['impact']] ?? 9) <=> ($rank[$b['impact']] ?? 9)
-            ?: $b['nodeCount'] <=> $a['nodeCount']);
-        $lis = '';
-        foreach ($viol as $v) {
-            $help = htmlspecialchars($v['help']);
-            $url2 = htmlspecialchars($v['helpUrl']);
-            $name = $url2 !== ''
-                ? "<a href=\"$url2\" target=\"_blank\" rel=\"noopener\">$help</a>" : $help;
-            $cnt  = (int)($v['nodeCount'] ?? 1);
-            $cntS = $cnt > 1 ? " <span class=\"opp-savings\">$cnt elements</span>" : '';
-            $sample = '';
-            if (!empty($v['samples'][0]['target'])) {
-                $sel = htmlspecialchars(mb_substr($v['samples'][0]['target'], 0, 80));
-                $sample = "<div class=\"sel\">$sel</div>";
-            }
-            $lis .= "<li>" . impact_badge($v['impact']) . " $name$cntS$sample</li>";
-        }
-
-        $expandable = $total > 0 && $lis !== '';
-        $caret   = $expandable ? '<span class="caret">▸</span>' : '';
-        $rowAttr = $expandable ? ' class="row expandable" onclick="toggleRow(this)"' : '';
-
-        $rows .= "<tr$rowAttr><td class=\"num\" data-sort=\"$i\">$caret$i</td>"
-               . "<td class=\"url-cell\" data-sort=\"$shortLc\"><a href=\"$urlEsc\" target=\"_blank\" rel=\"noopener\" onclick=\"event.stopPropagation()\">$short</a></td>"
-               . "$g"
-               . $cell('critical', impact_text_color('critical'))
-               . $cell('serious',  impact_text_color('serious'))
-               . $cell('moderate', impact_text_color('moderate'))
-               . $cell('minor',    impact_text_color('minor'))
-               . "<td data-sort=\"$total\" style=\"color:$totColor;font-weight:700\">$total</td>"
-               . "<td data-sort=\"$incomplete\">" . count_badge($incomplete, '#888888') . "</td></tr>";
-        if ($expandable) {
-            $rows .= "<tr class=\"detail-row\" hidden><td colspan=\"$colspan\">"
-                   . "<ul class=\"opp-list\">$lis</ul></td></tr>";
-        }
-    }
-    return <<<HTML
-
-<div class="section-title" id="results-$category">Results
-  <span class="hint-inline">— click a row with issues to see the details, or a column header to sort</span></div>
-<div class="table-wrap">
-  <table class="sortable">
-    <thead><tr>
-      <th onclick="sortTable(this)">#</th>
-      <th class="th-left" onclick="sortTable(this)">URL</th>$groupHead
-      <th onclick="sortTable(this)">Critical</th><th onclick="sortTable(this)">Serious</th>
-      <th onclick="sortTable(this)">Moderate</th><th onclick="sortTable(this)">Minor</th>
-      <th onclick="sortTable(this)">Total</th><th onclick="sortTable(this)">Review</th>
-    </tr></thead>
     <tbody>$rows</tbody>
   </table>
 </div>
@@ -1941,8 +1811,8 @@ function build_html(array $results, array $urlToGroup, array $agg,
 
     // Two tab panels — each carries its own full set of sections, filtered to
     // that category ('code' = in scope, 'design' = out of scope / contrast).
-    $codePanel   = tab_panel('code',   $agg, $results, $urlToGroup, $totalPages, true);
-    $designPanel = tab_panel('design', $agg, $results, $urlToGroup, $totalPages, false);
+    $codePanel   = tab_panel('code',   $agg, $totalPages, true);
+    $designPanel = tab_panel('design', $agg, $totalPages, false);
 
     $codeViol   = (int)($cat['code']['violations'] ?? 0);
     $designViol = (int)($cat['design']['violations'] ?? 0);
@@ -2051,6 +1921,25 @@ function build_html(array $results, array $urlToGroup, array $agg,
            text-align: center; white-space: nowrap; }
     .tab-count { margin-left: 5px; padding: 1px 6px; }
     .report-meta { gap: 8px; }
+    .issues-table, .issues-table tbody { display: block; width: 100%; }
+    .issues-table thead { display: none; }
+    .issues-table tr { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+                       grid-template-areas: "rule rule" "impact elements" "pages pages";
+                       gap: 12px 16px; padding: 14px; border-bottom: 1px solid var(--line); }
+    .issues-table tr:last-child { border-bottom: 0; }
+    .issues-table td { display: block; min-width: 0; padding: 0; border: 0; text-align: left; }
+    .issues-table tr:hover td { background: transparent; }
+    .issues-table .opp-title { grid-area: rule; }
+    .issues-table .impact-cell { grid-area: impact; }
+    .issues-table .pages-cell { grid-area: pages; }
+    .issues-table .elements-cell { grid-area: elements; }
+    .issues-table td[data-label]::before { content: attr(data-label); display: block;
+                                           margin-bottom: 4px; color: var(--soft);
+                                           font-size: .62rem; font-weight: 600;
+                                           letter-spacing: .06em; text-transform: uppercase; }
+    .issues-table .pgbar { width: 100%; min-width: 0; }
+    .issues-table .affected-pages summary { padding: 5px 0; font-size: .8rem; }
+    .issues-table .affected-page-list { max-height: 220px; }
   }
   .section-title { font-family: 'Poppins', sans-serif; font-size: 0.8rem; font-weight: 700;
                    color: var(--muted); text-transform: uppercase; letter-spacing: .1em; margin: 32px 0 10px; }
@@ -2076,24 +1965,9 @@ function build_html(array $results, array $urlToGroup, array $agg,
   th, td { padding: 8px 10px; text-align: center; border-bottom: 1px solid var(--line); }
   th     { background: var(--bg-soft); color: var(--muted); font-weight: 600;
            text-transform: uppercase; letter-spacing: .05em; white-space: nowrap; }
-  table.sortable th { cursor: pointer; user-select: none; }
-  table.sortable th:hover { color: var(--accent); }
   th.th-left { text-align: left; }
-  th.sort-asc::after  { content: " ▲"; font-size: 0.6rem; opacity: .7; }
-  th.sort-desc::after { content: " ▼"; font-size: 0.6rem; opacity: .7; }
-  td.url-cell { text-align: left; max-width: 320px; overflow: hidden;
-                text-overflow: ellipsis; white-space: nowrap; }
-  td.url-cell a { color: var(--accent); text-decoration: none; }
-  td.url-cell a:hover { text-decoration: underline; }
   td.gname { text-align: left; font-size: 0.72rem; color: var(--muted); white-space: nowrap; }
-  td.num   { color: var(--soft); width: 44px; white-space: nowrap; }
   tr:hover td { background: var(--accent-tint); }
-  tr.expandable { cursor: pointer; }
-  .caret { display: inline-block; margin-right: 4px; color: var(--accent);
-           font-size: 0.7rem; transition: transform .15s; }
-  tr.open .caret { transform: rotate(90deg); }
-  .detail-row > td { text-align: left; background: var(--bg-soft); padding: 4px 14px 10px; }
-  .detail-row:hover > td { background: var(--bg-soft); }
   .hint-inline { font-weight: 400; text-transform: none; letter-spacing: 0; color: var(--soft); }
   td.opp-title { text-align: left; }
   td.opp-title a { color: var(--accent); text-decoration: none; }
@@ -2104,6 +1978,15 @@ function build_html(array $results, array $urlToGroup, array $agg,
   .pgfill { height: 100%; border-radius: 6px; opacity: .85; }
   .pgtext { position: absolute; inset: 0; display: flex; align-items: center;
             justify-content: center; font-size: 0.7rem; color: var(--ink); }
+  .affected-pages { margin-top: 7px; text-align: left; }
+  .affected-pages summary { cursor: pointer; color: var(--accent); font-size: 0.72rem;
+                            font-weight: 600; width: fit-content; }
+  .affected-page-list { max-height: 180px; overflow: auto; margin: 6px 0 0;
+                        padding: 7px 10px 7px 26px; border: 1px solid var(--line);
+                        border-radius: 8px; background: var(--bg-soft); }
+  .affected-page-list li { margin: 3px 0; line-height: 1.35; }
+  .affected-page-list a { color: var(--accent); text-decoration: none; overflow-wrap: anywhere; }
+  .affected-page-list a:hover { text-decoration: underline; }
   .opp-container { display: flex; flex-direction: column; gap: 6px; }
   .opp-details   { background: var(--bg-soft); border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; }
   .opp-details summary { cursor: pointer; font-size: 0.82rem; }
@@ -2125,9 +2008,6 @@ function build_html(array $results, array $urlToGroup, array $agg,
   @media print {
     body { padding: 0; background: #fff; }
     a.card, .card, .table-wrap { box-shadow: none; }
-    table.sortable th { cursor: auto; }
-    th.sort-asc::after, th.sort-desc::after { content: ""; }
-    .caret { display: none; }
     .section-title { break-after: avoid; }
     tr, .opp-details, .card { break-inside: avoid; }
     .table-wrap { overflow: visible; }
@@ -2203,52 +2083,6 @@ function showTab(cat, btn) {
   });
 }
 
-function toggleRow(tr) {
-  var d = tr.nextElementSibling;
-  if (!d || !d.classList.contains('detail-row')) return;
-  if (d.hasAttribute('hidden')) { d.removeAttribute('hidden'); tr.classList.add('open'); }
-  else { d.setAttribute('hidden', ''); tr.classList.remove('open'); }
-}
-
-function sortTable(th) {
-  var table = th.closest('table');
-  var tbody = table.tBodies[0];
-  var headRow = th.parentNode;
-  var col = Array.prototype.indexOf.call(headRow.children, th);
-  var asc = !th.classList.contains('sort-asc');
-  for (var k = 0; k < headRow.children.length; k++)
-    headRow.children[k].classList.remove('sort-asc', 'sort-desc');
-  th.classList.add(asc ? 'sort-asc' : 'sort-desc');
-
-  // Pair each main row with its following detail row so they move together.
-  var rows = Array.prototype.slice.call(tbody.rows), pairs = [];
-  for (var i = 0; i < rows.length; i++) {
-    if (rows[i].classList.contains('detail-row')) continue;
-    var pair = [rows[i]];
-    if (rows[i + 1] && rows[i + 1].classList.contains('detail-row')) { pair.push(rows[i + 1]); i++; }
-    pairs.push(pair);
-  }
-
-  function keyOf(pair) {
-    var c = pair[0].cells[col];
-    if (!c) return { n: null, s: '' };
-    var raw = c.hasAttribute('data-sort') ? c.getAttribute('data-sort') : c.textContent.trim();
-    var numeric = raw !== '' && /^-?[0-9.]+$/.test(raw);
-    return { n: numeric ? parseFloat(raw) : null, s: raw.toLowerCase() };
-  }
-
-  var dir = asc ? 1 : -1;
-  pairs.sort(function (a, b) {
-    var errA = a[0].classList.contains('error-row'), errB = b[0].classList.contains('error-row');
-    if (errA !== errB) return errA ? 1 : -1;            // load errors always last
-    var ka = keyOf(a), kb = keyOf(b);
-    if (ka.n !== null && kb.n !== null) return (ka.n - kb.n) * dir;
-    if (ka.s !== kb.s) return (ka.s < kb.s ? -1 : 1) * dir;
-    return 0;
-  });
-
-  pairs.forEach(function (p) { p.forEach(function (r) { tbody.appendChild(r); }); });
-}
 </script>
 </body>
 </html>
@@ -2430,24 +2264,9 @@ function build_client_html(array $results, array $urlToGroup, array $agg,
   th, td { padding: 8px 10px; text-align: center; border-bottom: 1px solid var(--line); }
   th     { background: var(--bg-soft); color: var(--muted); font-weight: 600;
            text-transform: uppercase; letter-spacing: .05em; white-space: nowrap; }
-  table.sortable th { cursor: pointer; user-select: none; }
-  table.sortable th:hover { color: var(--accent); }
   th.th-left { text-align: left; }
-  th.sort-asc::after  { content: " ▲"; font-size: 0.6rem; opacity: .7; }
-  th.sort-desc::after { content: " ▼"; font-size: 0.6rem; opacity: .7; }
-  td.url-cell { text-align: left; max-width: 320px; overflow: hidden;
-                text-overflow: ellipsis; white-space: nowrap; }
-  td.url-cell a { color: var(--accent); text-decoration: none; }
-  td.url-cell a:hover { text-decoration: underline; }
   td.gname { text-align: left; font-size: 0.72rem; color: var(--muted); white-space: nowrap; }
-  td.num   { color: var(--soft); width: 44px; white-space: nowrap; }
   tr:hover td { background: var(--accent-tint); }
-  tr.expandable { cursor: pointer; }
-  .caret { display: inline-block; margin-right: 4px; color: var(--accent);
-           font-size: 0.7rem; transition: transform .15s; }
-  tr.open .caret { transform: rotate(90deg); }
-  .detail-row > td { text-align: left; background: var(--bg-soft); padding: 4px 14px 10px; }
-  .detail-row:hover > td { background: var(--bg-soft); }
   .hint-inline { font-weight: 400; text-transform: none; letter-spacing: 0; color: var(--soft); }
   td.opp-title { text-align: left; }
   td.opp-title a { color: var(--accent); text-decoration: none; }
@@ -2458,6 +2277,15 @@ function build_client_html(array $results, array $urlToGroup, array $agg,
   .pgfill { height: 100%; border-radius: 6px; opacity: .85; }
   .pgtext { position: absolute; inset: 0; display: flex; align-items: center;
             justify-content: center; font-size: 0.7rem; color: var(--ink); }
+  .affected-pages { margin-top: 7px; text-align: left; }
+  .affected-pages summary { cursor: pointer; color: var(--accent); font-size: 0.72rem;
+                            font-weight: 600; width: fit-content; }
+  .affected-page-list { max-height: 180px; overflow: auto; margin: 6px 0 0;
+                        padding: 7px 10px 7px 26px; border: 1px solid var(--line);
+                        border-radius: 8px; background: var(--bg-soft); }
+  .affected-page-list li { margin: 3px 0; line-height: 1.35; }
+  .affected-page-list a { color: var(--accent); text-decoration: none; overflow-wrap: anywhere; }
+  .affected-page-list a:hover { text-decoration: underline; }
   .opp-container { display: flex; flex-direction: column; gap: 6px; }
   .opp-details   { background: var(--bg-soft); border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; }
   .opp-details summary { cursor: pointer; font-size: 0.82rem; }
@@ -2479,9 +2307,6 @@ function build_client_html(array $results, array $urlToGroup, array $agg,
   @media print {
     body { padding: 0; background: #fff; }
     a.card, .card, .table-wrap { box-shadow: none; }
-    table.sortable th { cursor: auto; }
-    th.sort-asc::after, th.sort-desc::after { content: ""; }
-    .caret { display: none; }
     .section-title { break-after: avoid; }
     tr, .opp-details, .card, .finding, .sev-group, .rm-item,
     .diff-tile, .scope-out { break-inside: avoid; }
@@ -2571,52 +2396,6 @@ function showTab(cat, btn) {
   });
 }
 
-function toggleRow(tr) {
-  var d = tr.nextElementSibling;
-  if (!d || !d.classList.contains('detail-row')) return;
-  if (d.hasAttribute('hidden')) { d.removeAttribute('hidden'); tr.classList.add('open'); }
-  else { d.setAttribute('hidden', ''); tr.classList.remove('open'); }
-}
-
-function sortTable(th) {
-  var table = th.closest('table');
-  var tbody = table.tBodies[0];
-  var headRow = th.parentNode;
-  var col = Array.prototype.indexOf.call(headRow.children, th);
-  var asc = !th.classList.contains('sort-asc');
-  for (var k = 0; k < headRow.children.length; k++)
-    headRow.children[k].classList.remove('sort-asc', 'sort-desc');
-  th.classList.add(asc ? 'sort-asc' : 'sort-desc');
-
-  // Pair each main row with its following detail row so they move together.
-  var rows = Array.prototype.slice.call(tbody.rows), pairs = [];
-  for (var i = 0; i < rows.length; i++) {
-    if (rows[i].classList.contains('detail-row')) continue;
-    var pair = [rows[i]];
-    if (rows[i + 1] && rows[i + 1].classList.contains('detail-row')) { pair.push(rows[i + 1]); i++; }
-    pairs.push(pair);
-  }
-
-  function keyOf(pair) {
-    var c = pair[0].cells[col];
-    if (!c) return { n: null, s: '' };
-    var raw = c.hasAttribute('data-sort') ? c.getAttribute('data-sort') : c.textContent.trim();
-    var numeric = raw !== '' && /^-?[0-9.]+$/.test(raw);
-    return { n: numeric ? parseFloat(raw) : null, s: raw.toLowerCase() };
-  }
-
-  var dir = asc ? 1 : -1;
-  pairs.sort(function (a, b) {
-    var errA = a[0].classList.contains('error-row'), errB = b[0].classList.contains('error-row');
-    if (errA !== errB) return errA ? 1 : -1;            // load errors always last
-    var ka = keyOf(a), kb = keyOf(b);
-    if (ka.n !== null && kb.n !== null) return (ka.n - kb.n) * dir;
-    if (ka.s !== kb.s) return (ka.s < kb.s ? -1 : 1) * dir;
-    return 0;
-  });
-
-  pairs.forEach(function (p) { p.forEach(function (r) { tbody.appendChild(r); }); });
-}
 </script>
 </body>
 </html>
@@ -2730,7 +2509,7 @@ function print_summary(array $agg, array $results): void {
         $t['incomplete'], $agg['uniqueRules']);
 
     if ($agg['rules']) {
-        echo "\n  Top issues (by pages affected):\n";
+        echo "\n  Top issues (by impact):\n";
         foreach (array_slice($agg['rules'], 0, 8, true) as $id => $a) {
             printf("    %3d pages  [%-8s] %s\n",
                 $a['pages'], $a['impact'] ?? 'n/a', $a['help']);

@@ -158,10 +158,8 @@ When representative sampling is enabled, its coverage table appears before the f
 
 1. **Representative Scan Coverage** — when sampling is enabled, discovered/tested/skipped totals and detected-template counts per content type.
 2. **Summary** — element instances by impact (Critical / Serious / Moderate / Minor), pages affected, and unique failing rules.
-3. **Top Issues** — every failing rule ranked by pages affected, with impact badge, affected-pages bar, total elements, and a link to the Deque University fix guide.
-4. **By Sitemap Group** — issues per content type (Posts, Pages, Products, Collections, …).
-5. **Needs Manual Review** — axe "incomplete" results the engine couldn't decide automatically.
-6. **Results** — every tested page with its per-impact counts (sortable columns; click a row to expand its violations with a sample selector).
+3. **Top Issues** — every failing rule ranked by impact (Critical first, then Serious, Moderate and Minor) and pages affected, with an expandable list of the affected page URLs, impact badge, affected-pages bar, total elements, and a link to the Deque University fix guide.
+4. **Needs Manual Review** — axe "incomplete" results the engine couldn't decide automatically.
 
 ### Client PDF — for clients (`--pdf`, "Download PDF")
 
@@ -222,10 +220,11 @@ accessibility-bulk-scanner/
 └── .gitignore
 ```
 
-Run the template-sampling regression suite with:
+Run the PHP regression suites with:
 
 ```bash
 php tests/template_sampling_test.php
+php tests/report_layout_test.php
 ```
 
 ## Related
